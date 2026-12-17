@@ -156,3 +156,66 @@ bench --site <site> migrate          # creates Stock Category Mapping and syncs 
 bench build --app monthly_production_report && bench --site <site> clear-cache
 bench restart
 ```
+
+
+# Production Consumption & Cost Reconciliation reports
+
+Three Script Reports (module *Monthly Production Report*), sharing `monthly_production_report/production_common.py`.
+Read-only: nothing here writes to, submits or cancels any record.
+
+| Report | Ref DocType | Roles |
+|---|---|---|
+| Material Issue Without Work Order | Stock Entry | Manufacturing Manager/User, Stock Manager/User, Accounts Manager, System Manager |
+| Production Consumption vs BOM | Work Order | Manufacturing Manager/User, Stock Manager/User, System Manager |
+| Monthly Production Cost Reconciliation | Stock Entry | Manufacturing Manager, Stock Manager, Accounts Manager/User, System Manager |
+
+URLs: `/app/query-report/Material Issue Without Work Order`, `/app/query-report/Production Consumption vs BOM`,
+`/app/query-report/Monthly Production Cost Reconciliation`. Export to Excel: report menu > Export.
+
+## Facts verified in ERPNext 15.78.1 source / schema
+* Live = `docstatus = 1` (Stock Entry) / `is_cancelled = 0` (Stock Ledger, GL). An amendment is a new document, its cancelled original is dropped.
+* **ERPNext blanks `Stock Entry.work_order` for a Material Issue on validate** (`stock_entry.py`, `validate_work_order`). In standard
+  ERPNext every Material Issue is therefore "without Work Order"; a linked one exists only from imported / legacy data.
+  "Without Work Order" means *no linkage*, not an error.
+* Consumption = `Stock Entry Detail` rows with `s_warehouse`, not `is_finished_item`, not `is_scrap_item`, of `Manufacture` /
+  `Material Consumption for Manufacture` entries with `work_order` set (the rule behind `Work Order Item.consumed_qty`).
+  Job Card quantities come from the same entries, so Job Cards are not read separately.
+* `Material Transfer for Manufacture` only moves stock to WIP (returns: `is_return = 1`): shown as Transferred / Returned, never consumption.
+* WO `produced_qty` = sum(`fg_completed_qty`) - sum(`process_loss_qty`).
+* Value = Stock Ledger `stock_value_difference` joined by `voucher_detail_no` (pre-aggregated, so no join can duplicate); `basic_amount` is the fallback for rows without a ledger entry.
+* Quantities are compared in stock UOM (`transfer_qty`).
+
+## Material Issue Without Work Order
+Item-level rows, voucher total on every row, high-value indicator (filter *High Value Threshold*), *Minimum Issue Value* (voucher total),
+*Work Order Linkage* = Without (default) / With / All. Summary: vouchers, item rows, quantity per stock UOM, value, vouchers without WO.
+
+## Production Consumption vs BOM
+Standard qty = BOM qty per finished unit x produced qty (tick *Include Process Loss* to add process-loss qty);
+cost variance = actual - standard; variance % = cost variance / standard cost x 100. Tolerance % is a filter (default 5).
+Statuses: Within tolerance (green) / Excess consumption and Not in BOM (red) / Under consumption (blue) /
+No recorded production consumption, No production recorded, BOM missing, UOM mismatch (amber). Missing records are blank, never zero.
+Work Orders are listed when planned in, or active in, the date range; entries are measured up to *To Date*. Multi-level BOM Work Orders
+use the BOM Explosion Items, others the BOM Items, of the BOM stored on the Work Order (so BOM revisions are respected).
+
+## Monthly Production Cost Reconciliation
+Sections A-E, see the module docstring. KPI cards, native chart (issue vs consumption) plus four JS charts. *Fiscal Year* / *Month*
+set the dates; *Tolerance %* and *R&D Keywords* are filters. Warnings (banner) appear when opening + movements != closing, ledger != GL,
+consumption != ledger, GL unavailable (no permission / filtered), no production consumption recorded, no GL for issues (perpetual inventory off).
+Limits: Cost Centre cannot be applied to the Stock Ledger; GL is compared for Issue / Receipt / Transfer and total Stock accounts only
+(Manufacture entries post net per account); subcontracting cost = Subcontracting Receipt service cost; monthly production cost variance
+contains timing effects (material issued in one month, used in the next) - use Report 2 for lifecycle variance.
+
+## Tests / validation
+```bash
+bench --site <site> run-tests --module monthly_production_report.tests.test_production_cost_reports   # 25 tests, rolled back
+bench --site <site> execute monthly_production_report.validation.run --kwargs '{"company": "<Company>"}'  # read-only, Aug 2026
+```
+The tests use a company with an active Fiscal Year (the Fiscal Year must cover the test dates).
+
+## Deploy
+```bash
+cd ~/frappe-bench && bench --site <site> backup
+bench --site <site> install-app monthly_production_report   # first time only (adds the app; syncs all reports)
+bench --site <site> migrate                                # on later updates
+bench --site <site> clear-cache && bench restart
+```
